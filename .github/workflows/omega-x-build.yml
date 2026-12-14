@@ -1,3 +1,4 @@
+
 name: DIXONXD6 OMEGA X - Build
 
 on:
@@ -5,15 +6,15 @@ on:
     branches: [main, master]
     paths:
       - 'incoming/*.zip'
-      - '.github/workflows/build.yml'
+      - '.github/workflows/omega-x-build.yml'
   pull_request:
     paths:
       - 'incoming/*.zip'
-      - '.github/workflows/build.yml'
+      - '.github/workflows/omega-x-build.yml'
   workflow_dispatch:
     inputs:
       source_zip:
-        description: 'Ruta opcional de un ZIP de código dentro del repositorio (ej. incoming/omega_x.zip)'
+        description: 'Ruta opcional del ZIP dentro del repositorio'
         required: false
         type: string
         default: ''
@@ -25,6 +26,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,8 +48,7 @@ jobs:
               candidates = sorted(incoming.glob('*.zip')) if incoming.exists() else []
               if len(candidates) != 1:
                   raise SystemExit(
-                      f'Se esperaba exactamente un ZIP en incoming/; encontrados: {len(candidates)}. '
-                      'En ejecución manual, indica source_zip.'
+                      f'Se esperaba un ZIP en incoming/; encontrados: {len(candidates)}'
                   )
               archive = candidates[0]
 
@@ -65,28 +66,35 @@ jobs:
                   path = PurePosixPath(name)
                   mode = info.external_attr >> 16
                   if path.is_absolute() or '..' in path.parts or (path.parts and ':' in path.parts[0]):
-                      raise SystemExit(f'Ruta insegura dentro del ZIP: {name}')
+                      raise SystemExit(f'Ruta insegura: {name}')
                   if stat.S_ISLNK(mode):
                       raise SystemExit(f'Enlace simbólico no permitido: {name}')
               zf.extractall(work)
 
           projects = [p.parent for p in work.rglob('build.gradle') if p.is_file()]
           if len(projects) != 1:
-              raise SystemExit(f'Se esperaba exactamente un build.gradle; encontrados: {len(projects)}')
+              raise SystemExit(f'Se esperaba un build.gradle; encontrados: {len(projects)}')
 
           root = projects[0].resolve()
           if not (root / 'gradle.properties').is_file() or not (root / 'src').is_dir():
-              raise SystemExit('El ZIP no contiene un proyecto Gradle completo (gradle.properties y src requeridos).')
+              raise SystemExit('Proyecto Gradle incompleto.')
           if not (root / 'requirements.txt').is_file():
-              raise SystemExit('Falta requirements.txt en la raíz del proyecto extraído.')
-          for script in ('tools/gen/generate.py', 'tools/verify_generated.py', 'tools/verify_security.py', 'tools/final_audit.py'):
+              raise SystemExit('Falta requirements.txt.')
+
+          for script in (
+              'tools/gen/generate.py',
+              'tools/verify_generated.py',
+              'tools/verify_security.py',
+              'tools/final_audit.py'
+          ):
               if not (root / script).is_file():
-                  raise SystemExit(f'Falta el script requerido: {script}')
+                  raise SystemExit(f'Falta el script: {script}')
 
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write(f'project_root={root}\n')
-          print(f'Proyecto extraído correctamente desde: {archive}')
-          print(f'Raíz limpia de compilación: {root}')
+
+          print(f'ZIP extraído: {archive}')
+          print(f'Proyecto: {root}')
           PY
 
       - name: Set up Python
@@ -113,6 +121,30 @@ jobs:
       - name: Final integration audit
         working-directory: ${{ steps.extract.outputs.project_root }}
         run: python tools/final_audit.py
+
+      - name: Fix BlockState property access
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          p = Path("src/main/java/com/dixonxd6/omegax/registry/ModBlocks.java")
+          if not p.is_file():
+              raise SystemExit(f"No se encontró el archivo: {p}")
+
+          s = p.read_text(encoding="utf-8")
+          pattern = re.compile(r'\bstate\.get\(')
+          count = len(pattern.findall(s))
+
+          if count == 0:
+              raise SystemExit("No se encontraron llamadas state.get(); se detiene para evitar un cambio incorrecto.")
+
+          updated = pattern.sub("state.getValue(", s)
+          p.write_text(updated, encoding="utf-8")
+
+          print(f"Corregidas {count} llamadas en {p}")
+          PY
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
