@@ -1,0 +1,139 @@
+name: DIXONXD6 OMEGA X - Build
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'incoming/*.zip'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'incoming/*.zip'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      source_zip:
+        description: 'Ruta opcional de un ZIP de código dentro del repositorio (ej. incoming/omega_x.zip)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Safely extract uploaded source ZIP
+        id: extract
+        env:
+          SOURCE_ZIP: ${{ github.event.inputs.source_zip || '' }}
+        run: |
+          python - <<'PY'
+          import os, shutil, stat, zipfile
+          from pathlib import Path, PurePosixPath
+
+          chosen = os.environ.get('SOURCE_ZIP', '').strip()
+          if chosen:
+              archive = Path(chosen)
+          else:
+              incoming = Path('incoming')
+              candidates = sorted(incoming.glob('*.zip')) if incoming.exists() else []
+              if len(candidates) != 1:
+                  raise SystemExit(
+                      f'Se esperaba exactamente un ZIP en incoming/; encontrados: {len(candidates)}. '
+                      'En ejecución manual, indica source_zip.'
+                  )
+              archive = candidates[0]
+
+          if not archive.is_file():
+              raise SystemExit(f'No se encontró el ZIP: {archive}')
+
+          work = Path('.omega-source').resolve()
+          if work.exists():
+              shutil.rmtree(work)
+          work.mkdir(parents=True)
+
+          with zipfile.ZipFile(archive) as zf:
+              for info in zf.infolist():
+                  name = info.filename.replace('\\', '/')
+                  path = PurePosixPath(name)
+                  mode = info.external_attr >> 16
+                  if path.is_absolute() or '..' in path.parts or (path.parts and ':' in path.parts[0]):
+                      raise SystemExit(f'Ruta insegura dentro del ZIP: {name}')
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f'Enlace simbólico no permitido: {name}')
+              zf.extractall(work)
+
+          projects = [p.parent for p in work.rglob('build.gradle') if p.is_file()]
+          if len(projects) != 1:
+              raise SystemExit(f'Se esperaba exactamente un build.gradle; encontrados: {len(projects)}')
+
+          root = projects[0].resolve()
+          if not (root / 'gradle.properties').is_file() or not (root / 'src').is_dir():
+              raise SystemExit('El ZIP no contiene un proyecto Gradle completo (gradle.properties y src requeridos).')
+          if not (root / 'requirements.txt').is_file():
+              raise SystemExit('Falta requirements.txt en la raíz del proyecto extraído.')
+          for script in ('tools/gen/generate.py', 'tools/verify_generated.py', 'tools/verify_security.py', 'tools/final_audit.py'):
+              if not (root / script).is_file():
+                  raise SystemExit(f'Falta el script requerido: {script}')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'project_root={root}\n')
+          print(f'Proyecto extraído correctamente desde: {archive}')
+          print(f'Raíz limpia de compilación: {root}')
+          PY
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install generator dependencies
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: python -m pip install -r requirements.txt
+
+      - name: Regenerate OMEGA X content
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: python tools/gen/generate.py
+
+      - name: Validate generated resources
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: python tools/verify_generated.py
+
+      - name: Validate security invariants
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: python tools/verify_security.py
+
+      - name: Final integration audit
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: python tools/final_audit.py
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12.1'
+
+      - name: Build NeoForge mod
+        working-directory: ${{ steps.extract.outputs.project_root }}
+        run: gradle clean build --no-daemon --stacktrace
+
+      - name: Upload mod JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: DIXONXD6-OMEGA-X-0.5.6-alpha
+          path: ${{ steps.extract.outputs.project_root }}/build/libs/*.jar
+          if-no-files-found: error
+          retention-days: 14
+          
